@@ -1,0 +1,129 @@
+services:
+  zookeeper:
+    image: confluentinc/cp-zookeeper:latest
+    platform: linux/arm64
+    container_name: zookeeper
+    environment:
+      ZOOKEEPER_CLIENT_PORT: 2181
+    ports:
+      - "2181:2181"
+  kafka:
+    image: confluentinc/cp-kafka:7.4.0
+    platform: linux/arm64
+    container_name: kafka
+    environment:
+      KAFKA_BROKER_ID: 1
+      KAFKA_ZOOKEEPER_CONNECT: zookeeper:2181
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://localhost:9092,PLAINTEXT_INTERNAL://kafka:29092
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: PLAINTEXT:PLAINTEXT,PLAINTEXT_INTERNAL:PLAINTEXT
+      KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT_INTERNAL
+      KAFKA_LISTENERS: PLAINTEXT://0.0.0.0:9092,PLAINTEXT_INTERNAL://0.0.0.0:29092
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: 'true'
+    ports:
+      - "9092:9092"
+    depends_on:
+      - zookeeper
+
+  kafka-topics-setup:
+    image: confluentinc/cp-kafka:7.4.0
+    platform: linux/arm64
+    depends_on:
+      - kafka
+    command: >
+      bash -c "sleep 10 &&
+      kafka-topics --bootstrap-server kafka:29092 --create --if-not-exists --topic mysql-connector.db_movies_netflix_transact.Movie --partitions 1 --replication-factor 1 &&
+      kafka-topics --bootstrap-server kafka:29092 --create --if-not-exists --topic mysql-connector.db_movies_netflix_transact.Person --partitions 1 --replication-factor 1 &&
+      kafka-topics --bootstrap-server kafka:29092 --create --if-not-exists --topic mysql-connector.db_movies_netflix_transact.Gender --partitions 1 --replication-factor 1 &&
+      kafka-topics --bootstrap-server kafka:29092 --create --if-not-exists --topic mysql-connector.db_movies_netflix_transact.Participant --partitions 1 --replication-factor 1 &&
+      kafka-topics --bootstrap-server kafka:29092 --create --if-not-exists --topic mysql-connector.db_movies_netflix_transact.Movie_Gender --partitions 1 --replication-factor 1"
+
+  mysql:
+    image: mysql:8.0
+    platform: linux/arm64
+    container_name: mysql-container
+    command: --default-authentication-plugin=mysql_native_password --binlog-format=ROW --log-bin=mysql-bin --server-id=1
+    environment:
+      MYSQL_ROOT_PASSWORD: root
+      MYSQL_DATABASE: ${MYSQL_DATABASE_ORIGIN}
+      MYSQL_USER: ${MYSQL_USER_ORIGIN}
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD_ORIGIN}
+    volumes:
+      - ./init-db/db_movies_netflix_transact.sql:/docker-entrypoint-initdb.d/db_movies_netflix_transact.sql
+    ports:
+      - "3306:3306"
+
+  mysql-replica:
+    image: mysql:latest
+    platform: linux/arm64
+    container_name: mysql-replica
+    environment:
+      MYSQL_ROOT_PASSWORD: root
+      MYSQL_DATABASE: ${MYSQL_DATABASE_REPLICA}
+      MYSQL_USER: ${MYSQL_USER_REPLICA}
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD_REPLICA}
+    volumes:
+      - ./init-db/db_movies_netflix_replica.sql:/docker-entrypoint-initdb.d/db_movies_netflix_replica.sql
+    ports:
+      - "3307:3306"
+  debezium:
+    image: debezium/connect:2.7.3.Final
+    platform: linux/arm64
+    container_name: debezium
+    environment:
+      BOOTSTRAP_SERVERS: kafka:29092
+      GROUP_ID: 1
+      CONFIG_STORAGE_TOPIC: debezium_config
+      OFFSET_STORAGE_TOPIC: debezium_offset
+      STATUS_STORAGE_TOPIC: debezium_status
+      CONNECT_KEY_CONVERTER_SCHEMAS_ENABLE: "false"
+      CONNECT_VALUE_CONVERTER_SCHEMAS_ENABLE: "false"
+      CONNECT_KEY_CONVERTER: org.apache.kafka.connect.json.JsonConverter
+      CONNECT_VALUE_CONVERTER: org.apache.kafka.connect.json.JsonConverter
+      CONNECT_REST_ADVERTISED_HOST_NAME: debezium
+      CONNECT_REST_PORT: 8083
+      CONNECT_LOG4J_ROOT_LOGLEVEL: INFO
+    ports:
+      - "8083:8083"
+    depends_on:
+      - kafka
+      - mysql
+  debezium-setup:
+    image: curlimages/curl:latest
+    platform: linux/arm64
+    container_name: debezium-setup
+    depends_on:
+      - debezium
+    volumes:
+      - ./register-mysql.json:/register-mysql.json
+    command: >
+      sh -c "sleep 10 && curl -i -X POST -H 'Accept:application/json' -H 'Content-Type:application/json' http://debezium:8083/connectors/ -d @/register-mysql.json"
+
+  spark-master:
+    image: docker.io/bitnami/spark:3.5.0
+    platform: linux/arm64
+    environment:
+      - SPARK_MODE=master
+      - SPARK_RPC_AUTHENTICATION_ENABLED=no
+      - SPARK_RPC_ENCRYPTION_ENABLED=no
+      - SPARK_LOCAL_STORAGE_ENCRYPTION_ENABLED=no
+      - SPARK_SSL_ENABLED=no
+      - SPARK_USER=spark
+    ports:
+      - '8080:8080'
+      - '7077:7077'
+  spark-worker:
+    image: docker.io/bitnami/spark:3.5.0
+    platform: linux/arm64
+    environment:
+      - SPARK_MODE=worker
+      - SPARK_MASTER_URL=spark://spark-master:7077
+      - SPARK_WORKER_MEMORY=1G
+      - SPARK_WORKER_CORES=1
+      - SPARK_RPC_AUTHENTICATION_ENABLED=no
+      - SPARK_RPC_ENCRYPTION_ENABLED=no
+      - SPARK_LOCAL_STORAGE_ENCRYPTION_ENABLED=no
+      - SPARK_SSL_ENABLED=no
+      - SPARK_USER=spark
+    depends_on:
+      - spark-master
